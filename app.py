@@ -1,5 +1,6 @@
 """Snag: paste a link, get the video. One small server, one page."""
 import asyncio
+import hmac
 import html
 import ipaddress
 import itertools
@@ -11,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,6 +21,8 @@ from urllib.parse import unquote, urljoin, urlparse
 import uvicorn
 import yt_dlp
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
@@ -30,6 +34,9 @@ KEEP_SECONDS = 30 * 60
 MAX_WAITING = 8
 CONVERT = os.environ.get("SNAG_CONVERT") == "1"
 ALLOW_PRIVATE = os.environ.get("SNAG_ALLOW_PRIVATE") == "1"
+# Set only on the Mac copy: the website it serves, and the key that lets a phone in.
+SITE = os.environ.get("SNAG_SITE", "").rstrip("/")
+KEY = os.environ.get("SNAG_KEY", "")
 
 shutil.rmtree(WORK, ignore_errors=True)
 WORK.mkdir(parents=True)
@@ -92,6 +99,8 @@ class Job:
         self.choices = []
         self.entries = []
         self.error = ""
+        self.reason = ""
+        self.refused = False
         self.note = ""
         self.path = None
         self.filename = ""
@@ -110,6 +119,8 @@ class Job:
             "size": self.size,
             "choices": self.choices,
             "error": self.error,
+            "reason": self.reason,
+            "refused": self.refused,
             "note": self.note,
             "filename": self.filename,
         }
@@ -144,7 +155,7 @@ class Quiet:
     def error(self, _): pass
 
 
-def options(job, referer=None):
+def options(job, headers=None):
     seen = {}
 
     def progress(d):
@@ -201,8 +212,8 @@ def options(job, referer=None):
         "concurrent_fragment_downloads": 4,
         "cachedir": str(WORK / "cache"),
     }
-    if referer:
-        opts["http_headers"] = {"Referer": referer}
+    if headers:
+        opts["http_headers"] = headers
     return opts
 
 
@@ -253,9 +264,9 @@ def scan(url, titles, referer=None, depth=0, visited=None):
                 yield from scan(frame, titles, url, depth + 1, visited)
 
 
-def look_up(job, url, referer=None):
+def look_up(job, url, headers=None):
     """Return (videos, options used). Nothing is downloaded yet."""
-    opts = options(job, referer)
+    opts = options(job, headers)
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False, process=False)
         for _ in range(5):
@@ -276,10 +287,76 @@ def look_up(job, url, referer=None):
             "extractor": info.get("extractor") or "generic",
             "extractor_key": info.get("extractor_key") or "Generic",
         }
-        return [{"info": v, "extra": extra, "referer": referer, "page_title": name} for v in videos]
+        return [{"info": v, "extra": extra, "headers": headers, "page_title": name} for v in videos]
 
 
 NOT_FOUND = re.compile(r"unsupported url|no video|no media|unable to extract|http error 404", re.I)
+
+
+def watch(job, url, titles, seconds=25):
+    """Play the page in a real browser and yield the video files its player asks for."""
+    try:
+        from playwright.sync_api import Error, sync_playwright
+    except ImportError:
+        return
+    found, checked = {}, {}
+
+    def allow(route):
+        host = urlparse(route.request.url).hostname
+        if host and host not in checked:
+            try:
+                _public_only(host, None)
+                checked[host] = True
+            except (OSError, UnicodeError):
+                checked[host] = False
+        route.continue_() if checked.get(host, True) else route.abort()
+
+    def note(response):
+        kind = response.headers.get("content-type", "").lower()
+        link, path = response.url, response.url.split("?")[0]
+        video = re.search(VIDEO_FILE, path, re.I) or kind.startswith("video/") or "mpegurl" in kind or "dash+xml" in kind
+        piece = re.search(r"\.(ts|m4s)$", path, re.I) or "mp2t" in kind or "iso.segment" in kind
+        if link.startswith("http") and video and not piece:
+            sent = response.request.headers
+            found.setdefault(link, {k.title(): sent[k] for k in ("referer", "user-agent") if sent.get(k)})
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(chromium_sandbox=os.geteuid() != 0, args=["--mute-audio", "--autoplay-policy=no-user-gesture-required"])
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 800})
+            page.route("**/*", allow)
+            page.on("response", note)
+            page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            titles.append(page.title())
+            until = time.time() + seconds
+            pressed = False
+            while time.time() < until and not found and not job.cancelled:
+                page.wait_for_timeout(1500)
+                for frame in page.frames:
+                    try:
+                        frame.evaluate("document.querySelectorAll('video').forEach(v => { v.muted = true; v.play().catch(() => {}) })")
+                        button = frame.locator("[aria-label*='play' i], [title*='play' i], [class*='play-button' i], [class*='playbutton' i], video").first
+                        if not pressed and button.count():
+                            button.click(timeout=1500, force=True)
+                            pressed = True
+                    except Error:
+                        continue
+            if found:
+                page.wait_for_timeout(2000)
+        finally:
+            browser.close()
+    links = sorted(found, key=lambda x: (bool(UNLIKELY.search(x)), not re.search(r"\.(m3u8|mpd)", x, re.I)))
+    for link in links[:6]:
+        yield link, found[link]
+
+
+def candidates(job, titles):
+    for link, page in scan(job.url, titles):
+        yield link, {"Referer": page}
+    try:
+        yield from watch(job, job.url, titles)
+    except Exception as e:
+        print(f"[snag] browser: {str(e)[:200]}", flush=True)
 
 
 def find(job):
@@ -290,11 +367,11 @@ def find(job):
             raise
         first = e
     titles = []
-    for link, page in scan(job.url, titles):
+    for link, headers in candidates(job, titles):
         if job.cancelled:
             raise Stop("Cancelled.")
         try:
-            videos = look_up(job, link, page)
+            videos = look_up(job, link, headers)
         except Exception:
             continue
         # The page the person pasted has a better name than the bare file does.
@@ -350,7 +427,7 @@ def make_playable(job, path):
 def download(job, video):
     job.state = "downloading"
     job.title = title_of(video)
-    with yt_dlp.YoutubeDL(options(job, video["referer"])) as ydl:
+    with yt_dlp.YoutubeDL(options(job, video["headers"])) as ydl:
         # Note how many files are coming before they start, so progress is honest.
         original = ydl.process_info
 
@@ -375,11 +452,13 @@ def download(job, video):
     job.state = "ready"
 
 
+REFUSED = re.compile(r"not a bot|http error (401|403|429)|log ?in|sign ?in|cookies|registered users|blocked|captcha|rate.?limit|status code|unexpected response|timed out|connection", re.I)
+
+
 def explain(error):
-    text = str(error)
-    low = text.lower()
-    if "confirm you" in low and "bot" in low:
-        return "YouTube is refusing this server. Run Snag on your Mac for YouTube links."
+    low = str(error).lower()
+    if "not a bot" in low:
+        return "YouTube wants proof that you're a person right now. Try again later."
     if "drm" in low:
         return "That video is copy-protected, so it can't be downloaded."
     if any(w in low for w in ("private", "log in", "login", "sign in", "members-only", "cookies", "registered users")):
@@ -387,7 +466,7 @@ def explain(error):
     if "not available in your country" in low or "geo" in low:
         return "That video isn't available in the country this server is in."
     if "http error 403" in low or "http error 429" in low:
-        return "That site refused this server. Try again later, or run Snag on your Mac."
+        return "That site is turning downloads away right now. Try again later."
     if "http error 404" in low or "unavailable" in low or "removed" in low:
         return "That video is gone, or the link is wrong."
     if "unsupported url" in low or "no video" in low:
@@ -407,7 +486,13 @@ def guard(work):
                 cause = (getattr(cause, "exc_info", None) or [None, None])[1] or cause.__cause__ or cause.__context__
             if not isinstance(e, Stop) and not cause:
                 print(f"[snag] {urlparse(job.url).hostname}: {str(e)[:300]}", flush=True)
-            job.fail(str(cause) if cause else explain(e))
+            if not cause:
+                job.reason = re.sub(r"\s+", " ", re.sub(r"\x1b\[[\d;]*m", "", str(e)))[:400]
+                job.refused = not KEY and "drm" not in job.reason.lower() and bool(REFUSED.search(job.reason))
+            if job.refused:
+                job.fail("That site turns away cloud servers like this one. Your Mac can get it over your home internet.")
+            else:
+                job.fail(str(cause) if cause else explain(e))
     return run
 
 
@@ -445,7 +530,50 @@ def say(message, status=400):
     return JSONResponse({"error": message}, status)
 
 
+def let_in(request):
+    return not KEY or hmac.compare_digest(request.headers.get("x-snag-key", "").encode(), KEY.encode())
+
+
+# The website remembers where each paired Mac can be reached. A Mac checks in every
+# minute, so this list rebuilds itself whenever the site restarts.
+HOMES = {}
+HOME_URL = re.compile(os.environ.get("SNAG_HOME_URL", r"https://[a-z0-9-]+\.trycloudflare\.com"))
+
+
+def answers(url):
+    try:
+        with urllib.request.urlopen(url + "/healthz", timeout=8) as r:
+            return r.read(2) == b"ok"
+    except Exception:
+        return False
+
+
+async def home_beat(request):
+    data = await body(request)
+    key, url = str(data.get("key", "")), str(data.get("url", ""))
+    if not re.fullmatch(r"[\w-]{22,64}", key) or not HOME_URL.fullmatch(url):
+        return say("That Mac couldn't be paired.")
+    reachable = await asyncio.to_thread(answers, url)
+    if reachable:
+        if len(HOMES) > 200:
+            HOMES.pop(min(HOMES, key=lambda k: HOMES[k][1]))
+        HOMES[key] = (url, time.time())
+    return JSONResponse({"reachable": reachable})
+
+
+async def home_find(request):
+    url, seen = HOMES.get(request.headers.get("x-snag-key", ""), ("", 0))
+    return JSONResponse({"url": url if time.time() - seen < 200 else ""}, headers={"Cache-Control": "no-store"})
+
+
+async def mac_script(request):
+    site = os.environ.get("RENDER_EXTERNAL_URL") or str(request.base_url).rstrip("/")
+    return PlainTextResponse((HERE / "mac.sh").read_text().replace("__SITE__", site))
+
+
 async def api_start(request):
+    if not let_in(request):
+        return say("This phone isn't paired with that Mac.", 403)
     data = await body(request)
     if sum(j.state in ("looking", "downloading", "finishing") for j in JOBS.values()) >= MAX_WAITING:
         return say("Too many downloads are running. Wait for one to finish.", 429)
@@ -502,13 +630,18 @@ app = Starlette(routes=[
     Route("/", home),
     Route("/healthz", lambda _: PlainTextResponse("ok")),
     Route("/robots.txt", robots),
+    Route("/mac", mac_script),
+    Route("/api/home", home_find),
+    Route("/api/home/beat", home_beat, methods=["POST"]),
     Route("/api/start", api_start, methods=["POST"]),
     Route("/api/job/{id}", api_job, methods=["GET", "DELETE"]),
     Route("/api/job/{id}/pick", api_pick, methods=["POST"]),
     Route("/file/{id}", file),
     Mount("/static", StaticFiles(directory=HERE / "static")),
-])
+], middleware=[
+    Middleware(CORSMiddleware, allow_origins=[SITE], allow_methods=["GET", "POST", "DELETE"], allow_headers=["content-type", "x-snag-key"], max_age=86400),
+] if SITE else [])
 
 if __name__ == "__main__":
     threading.Thread(target=sweep, daemon=True).start()
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8700")), log_level="warning")
+    uvicorn.run(app, host="127.0.0.1" if KEY else "0.0.0.0", port=int(os.environ.get("PORT", "8700")), log_level="warning")

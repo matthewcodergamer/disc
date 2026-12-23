@@ -69,6 +69,9 @@ input:focus-visible{outline-offset:0}
 ul{list-style:none;padding:0;margin-top:18px;border-top:1px solid rgba(255,255,255,.35)}
 li button{background:none;color:var(--white);border-radius:0;height:auto;min-height:58px;padding:12px 0;justify-content:space-between;gap:16px;text-align:left;font-weight:600;font-size:17px;line-height:1.3;border-bottom:1px solid rgba(255,255,255,.35)}
 li button:active{background:var(--deep)}
+ol{margin-top:16px;padding-left:1.35em;display:grid;gap:12px}
+ol li::marker{font-weight:700}
+code{display:block;margin-top:10px;padding:14px 16px;border-radius:6px;background:var(--deep);font:500 15px/1.45 ui-monospace,Menlo,monospace;overflow-wrap:anywhere;user-select:all;-webkit-user-select:all}
 li span:last-child{color:var(--soft);font-feature-settings:"tnum";flex:none;font-weight:500}
 @media (min-width:760px){
   body{padding:0 max(32px,calc(50vw - 470px)) 48px}
@@ -104,6 +107,7 @@ li span:last-child{color:var(--soft);font-feature-settings:"tnum";flex:none;font
   <form class="act" id="form" novalidate>
     <input id="link" type="url" inputmode="url" enterkeyhint="go" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Video link" aria-label="Video link">
     <button id="go">Paste and download</button>
+    <button class="plain" id="useMac" type="button" hidden>Set up my Mac</button>
   </form>
 </main>
 
@@ -118,6 +122,19 @@ li span:last-child{color:var(--soft);font-feature-settings:"tnum";flex:none;font
   <p class="say" id="chooseSay"></p>
   <ul id="list"></ul>
   <div class="act"><button class="plain" id="back" type="button">Use a different link</button></div>
+</main>
+
+<main id="mac" hidden>
+  <h1>Use your Mac</h1>
+  <p class="say">YouTube, TikTok and others turn away cloud servers. Your Mac downloads over your home internet instead, and this page stays the same.</p>
+  <ol>
+    <li>On your Mac, open Terminal, paste this line and press Return.<code id="line"></code></li>
+    <li>Point your phone’s camera at the code that appears.</li>
+  </ol>
+  <div class="act">
+    <button id="copy" type="button">Copy the line</button>
+    <button class="plain" id="leaveMac" type="button">Back</button>
+  </div>
 </main>
 
 <main id="ready" hidden>
@@ -138,6 +155,9 @@ const COLOURS = ["#F4F4F4","#F5DC1E","#1FCBD6","#22B852","#DB3FC3","#E5382F","#4
 $("bars").innerHTML = COLOURS.map((c, n) => `<i style="--c:${c};--n:${n}"></i>`).join("");
 const bars = [...$("bars").children];
 
+const LINE = `curl -fsSL ${location.origin}/mac | bash`;
+const WORKS = "Works with posts, and with pages that have a video inside them.";
+let key = "", base = "", refused = false;
 let run = 0, job = null, blobUrl = "", file = null, xhr = null, lock = null;
 
 const mb = n => n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : n >= 1e7 ? Math.round(n / 1e6) + " MB" : (n / 1e6).toFixed(1) + " MB";
@@ -145,7 +165,7 @@ const clock = s => s ? `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padSt
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
 function show(name) {
-  for (const s of ["idle", "busy", "choose", "ready"]) $(s).hidden = s !== name;
+  for (const s of ["idle", "busy", "choose", "mac", "ready"]) $(s).hidden = s !== name;
   scrollTo(0, 0);
 }
 function fill(percent) {
@@ -165,7 +185,7 @@ async function awake(on) {
 function reset() {
   run++;
   xhr?.abort();
-  if (job && !["ready", "error"].includes(job.state)) fetch("/api/job/" + job.id, { method: "DELETE" }).catch(() => {});
+  if (job && !["ready", "error"].includes(job.state)) fetch(base + "/api/job/" + job.id, { method: "DELETE" }).catch(() => {});
   $("frame").querySelector("video")?.remove();
   if (blobUrl) URL.revokeObjectURL(blobUrl);
   job = file = xhr = null; blobUrl = "";
@@ -174,7 +194,9 @@ function reset() {
 function home(problem) {
   reset();
   $("headline").textContent = problem ? "That didn’t work" : "Paste a link. Keep the video.";
-  $("hint").textContent = problem || "Works with posts, and with pages that have a video inside them.";
+  $("hint").textContent = problem || WORKS;
+  $("useMac").hidden = !(problem && refused);
+  refused = false;
   if (!problem) $("link").value = "";
   label(); show("idle");
 }
@@ -183,11 +205,24 @@ function label() { $("go").textContent = $("link").value.trim() ? "Download vide
 async function ask(path, data) {
   let answer;
   try {
-    answer = await fetch(path, data ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) } : undefined);
+    const headers = base ? { "X-Snag-Key": key } : {};
+    if (data) headers["Content-Type"] = "application/json";
+    answer = await fetch(base + path, data ? { method: "POST", headers, body: JSON.stringify(data) } : { headers });
   } catch { throw new Error("Can’t reach the server. Check your connection and try again."); }
   const out = await answer.json().catch(() => ({ error: "The server is starting up. Try again in a minute." }));
   if (!answer.ok || (out.error && out.state !== "error")) throw new Error(out.error || "The server is busy. Try again in a minute.");
   return out;
+}
+
+// A paired Mac is used first. Its address changes, so the site is asked for it each time.
+async function findMac() {
+  base = "";
+  if (!key) return "none";
+  try {
+    const { url } = await (await fetch("/api/home", { headers: { "X-Snag-Key": key } })).json();
+    if (url && (await fetch(url + "/healthz", { signal: AbortSignal.timeout?.(8000) })).ok) { base = url; return "on"; }
+  } catch {}
+  return "off";
 }
 
 async function start(text) {
@@ -199,6 +234,8 @@ async function start(text) {
   show("busy");
   const slow = setTimeout(() => { if (me === run) $("detail").textContent = "Waking the server. The first video of the day can take a minute."; }, 6000);
   try {
+    await findMac();
+    if (me !== run) return;
     const first = await ask("/api/start", { url: text });
     if (me !== run) return;
     job = first;
@@ -216,7 +253,11 @@ async function follow(me) {
     catch (e) { if (++misses > 4 || /restarted/.test(e.message)) throw e; await wait(1000); continue; }
     if (me !== run) return;
     job = now;
-    if (job.state === "error") throw new Error(job.error);
+    if (job.state === "error") {
+      refused = job.refused;
+      if (refused && key) throw new Error("That site turns away cloud servers, and your Mac isn’t answering. Turn it on, connect it to the internet, then try again.");
+      throw new Error(job.error);
+    }
     if (job.state === "choose") return choose();
     if (job.state === "ready") return deliver(me);
     if (job.state !== "looking") {
@@ -262,7 +303,7 @@ function pull(path, onStep) {
 
 async function deliver(me) {
   searching(false);
-  const path = "/file/" + job.id;
+  const path = base + "/file/" + job.id;
   const hold = iOS && job.size < TOO_BIG_TO_HOLD;
   if (hold) {
     $("stage").textContent = "Sending to your phone";
@@ -321,10 +362,30 @@ $("link").onpaste = () => setTimeout(() => {
 });
 $("cancel").onclick = $("back").onclick = $("another").onclick = () => home();
 $("photos").onclick = share;
+$("line").textContent = LINE;
+$("useMac").onclick = () => show("mac");
+$("leaveMac").onclick = () => home();
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText(LINE); $("copy").textContent = "Copied"; setTimeout(() => $("copy").textContent = "Copy the line", 2000); }
+  catch { getSelection().selectAllChildren($("line")); }
+};
 
 // A link can be handed over in the address too: /#https://…
-const handed = decodeURIComponent(location.hash.slice(1));
-if (/^https?:/.test(handed)) { history.replaceState(null, "", "/"); $("link").value = handed; start(handed); }
+function handOver() {
+  const handed = decodeURIComponent(location.hash.slice(1));
+  if (handed.startsWith("pair=")) key = handed.slice(5);
+  try { key ? localStorage.setItem("mac", key) : key = localStorage.getItem("mac") || ""; } catch {}
+  // Kept in the address so that a Home Screen copy of this page stays paired.
+  if (key) document.querySelector("link[rel=manifest]")?.remove();
+  history.replaceState(null, "", key ? "/#pair=" + key : "/");
+  if (handed === "mac") return show("mac");
+  if (/^https?:/.test(handed)) { $("link").value = handed; return start(handed); }
+  if (key) findMac().then(state => {
+    if (!$("idle").hidden) $("hint").textContent = state === "on" ? "Your Mac is connected, so downloads use your home internet." : "Your Mac isn’t answering. Some sites won’t work until it’s on.";
+  });
+}
+addEventListener("hashchange", handOver);
+handOver();
 </script>
 </body>
 </html>

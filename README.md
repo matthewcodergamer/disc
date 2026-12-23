@@ -14,15 +14,24 @@ On the iPhone, open the link in Safari and use Share, then Add to Home Screen.
 Render's free plan sleeps after 15 minutes without a visit, so the first video after a break takes about a
 minute longer. It includes 5 GB of downloads a month.
 
-## Run it on a Mac
+## Let your Mac do the downloading
 
-YouTube often refuses cloud servers. Running Snag at home avoids that, and there is no monthly limit. Paste this into Terminal:
+YouTube, TikTok and others often turn away cloud servers. Set your Mac up once and it downloads over your home
+internet instead, while the link on your phone stays the same. On the Mac, paste this into Terminal:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/matthewcodergamer/disc/snag/mac.sh | bash
+curl -fsSL https://snag-matthewcoder.onrender.com/mac | bash
 ```
 
-It prints a code to scan with the phone. The link changes each time and works while the window is open.
+Then point the phone's camera at the code it shows. If Snag is already on the Home Screen, delete it and add it again
+after scanning.
+
+- It keeps its files in `~/Snag` and starts when you log in. The Mac has to be on and awake.
+- Only phones that scanned the code can use the Mac, and it won't open addresses on your home network.
+- It plays pages in a real browser when that's the only way to find an embedded video.
+- To remove it: `curl -fsSL https://snag-matthewcoder.onrender.com/mac | bash -s remove`
+
+Videos go from the Mac to the phone through a free Cloudflare quick tunnel, so they don't use Render's allowance.
 
 ## What it can and can't get
 
@@ -35,7 +44,7 @@ Only download videos you have the right to keep.
 ## When a site stops working
 
 Sites change often and yt-dlp follows them. In Render choose **Manual Deploy**, then **Clear build cache & deploy**
-to pick up the newest version. The Mac command always fetches the newest one.
+to pick up the newest version. The Mac updates itself every day.
 
 ## Settings
 
@@ -43,4 +52,4 @@ to pick up the newest version. The Mac command always fetches the newest one.
 | --- | --- | --- |
 | `SNAG_MAX_MB` | `1500` | Largest video allowed |
 | `SNAG_WORKERS` | `2` | Downloads at the same time |
-| `SNAG_CONVERT` | off | Set to `1` to convert formats Photos can't open (needs a fast computer) |
+| `SNAG_CONVERT` | off | Set to `1` to convert formats Photos can't open (the Mac does this) |
