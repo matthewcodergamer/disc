@@ -27,7 +27,7 @@ It can't save from YouTube, which never gives the page a file.
 
 ## Let your Mac do the downloading
 
-YouTube, TikTok and others often turn away cloud servers. Set your Mac up once and it downloads over your home
+YouTube and some other sites turn away cloud servers. Set your Mac up once and it downloads over your home
 internet instead, while the link on your phone stays the same. On the Mac, paste this into Terminal:
 
 ```bash
