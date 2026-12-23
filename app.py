@@ -105,6 +105,7 @@ class Job:
         self.path = None
         self.filename = ""
         self.cancelled = False
+        self.jar = None
         self.touched = time.time()
         self.dir = WORK / self.id
         self.dir.mkdir()
@@ -217,6 +218,17 @@ def options(job, headers=None):
     return opts
 
 
+def session(job, opts):
+    """Every step of one download shares its cookies, as a browser tab would.
+    Many sites hand out a cookie with the page and refuse the file without it."""
+    ydl = yt_dlp.YoutubeDL(opts)
+    if job.jar is None:
+        job.jar = ydl.cookiejar
+    else:
+        ydl.cookiejar = job.jar
+    return ydl
+
+
 VIDEO_FILE = r"\.(?:m3u8|mpd|mp4|m4v|mov|webm)(?:\?[^\s\"'<>\\)]*)?"
 ABSOLUTE = re.compile(r"(?:https?:)?//[^\s\"'<>\\()]+?" + VIDEO_FILE, re.I)
 QUOTED = re.compile(r"[\"'(=]\s*([^\"'()\s<>=]+?" + VIDEO_FILE + r")", re.I)
@@ -224,21 +236,21 @@ FRAME = re.compile(r"<(?:iframe|embed|object)\b[^>]*?\b(?:data-)?(?:lazy-)?(?:sr
 UNLIKELY = re.compile(r"preview|thumb|sprite|teaser|/ads?/|advert|preroll", re.I)
 
 
-def fetch(url, referer):
+def fetch(job, url, referer):
     headers = {"Referer": referer} if referer else {}
-    with yt_dlp.YoutubeDL({"logger": Quiet(), "quiet": True, "socket_timeout": 15}) as ydl:
+    with session(job, {"logger": Quiet(), "quiet": True, "socket_timeout": 15}) as ydl:
         with ydl.urlopen(yt_dlp.networking.Request(url, headers=headers)) as page:
             return page.url, page.read(4_000_000).decode("utf-8", "replace")
 
 
-def scan(url, titles, referer=None, depth=0, visited=None):
+def scan(job, url, titles, referer=None, depth=0, visited=None):
     """Read a page and the frames inside it, yielding (video link, page it sits on)."""
     visited = visited if visited is not None else set()
     if url in visited or len(visited) > 12:
         return
     visited.add(url)
     try:
-        url, text = fetch(url, referer)
+        url, text = fetch(job, url, referer)
     except Exception:
         return
     # Players often hide the link inside JSON or percent-encoding.
@@ -261,13 +273,13 @@ def scan(url, titles, referer=None, depth=0, visited=None):
             frame = urljoin(url, m.group(1).strip())
             if frame.startswith("http"):
                 yield frame, url
-                yield from scan(frame, titles, url, depth + 1, visited)
+                yield from scan(job, frame, titles, url, depth + 1, visited)
 
 
 def look_up(job, url, headers=None):
     """Return (videos, options used). Nothing is downloaded yet."""
-    opts = options(job, headers)
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    source = url
+    with session(job, options(job, headers)) as ydl:
         info = ydl.extract_info(url, download=False, process=False)
         for _ in range(5):
             if not info or info.get("_type") != "url":
@@ -287,7 +299,10 @@ def look_up(job, url, headers=None):
             "extractor": info.get("extractor") or "generic",
             "extractor_key": info.get("extractor_key") or "Generic",
         }
-        return [{"info": v, "extra": extra, "headers": headers, "page_title": name} for v in videos]
+        return [
+            {"info": v, "extra": extra, "headers": headers, "page_title": name, "source": source, "index": i}
+            for i, v in enumerate(videos)
+        ]
 
 
 NOT_FOUND = re.compile(r"unsupported url|no video|no media|unable to extract|http error 404", re.I)
@@ -351,7 +366,7 @@ def watch(job, url, titles, seconds=25):
 
 
 def candidates(job, titles):
-    for link, page in scan(job.url, titles):
+    for link, page in scan(job, job.url, titles):
         yield link, {"Referer": page}
     try:
         yield from watch(job, job.url, titles)
@@ -435,7 +450,26 @@ def make_playable(job, path):
 def download(job, video):
     job.state = "downloading"
     job.title = title_of(video)
-    with yt_dlp.YoutubeDL(options(job, video["headers"])) as ydl:
+    try:
+        save(job, video)
+    except yt_dlp.utils.DownloadError as e:
+        if "403" not in str(e):
+            raise
+        # The link may have gone stale, or only this version of the video is refused.
+        # Start clean, and test each version before settling on one.
+        for f in job.dir.iterdir():
+            f.unlink()
+        job.jar, job.percent = None, 0
+        again = look_up(job, video["source"], video["headers"])
+        save(job, again[min(video["index"], len(again) - 1)], careful=True)
+    keep(job)
+
+
+def save(job, video, careful=False):
+    opts = options(job, video["headers"])
+    if careful:
+        opts["check_formats"] = "selected"
+    with session(job, opts) as ydl:
         # Note how many files are coming before they start, so progress is honest.
         original = ydl.process_info
 
@@ -446,6 +480,9 @@ def download(job, video):
             return original(info)
         ydl.process_info = process_info
         ydl.process_ie_result(video["info"], download=True, extra_info=video["extra"])
+
+
+def keep(job):
     files = [f for f in job.dir.iterdir() if f.is_file() and f.suffix not in (".part", ".ytdl", ".temp")]
     if not files:
         raise Stop("Nothing came back from that link. Open it in Safari to check that the video still plays.")
