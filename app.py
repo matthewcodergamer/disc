@@ -360,6 +360,14 @@ def candidates(job, titles):
 
 
 def find(job):
+    # Vimeo's own pages ask for a login, but its public player usually doesn't.
+    vimeo = re.match(r"https?://(?:www\.)?vimeo\.com/(?:channels/[\w-]+/|groups/[\w-]+/videos/)?(\d+)(?:/(\w+))?", job.url)
+    if vimeo:
+        try:
+            player = f"https://player.vimeo.com/video/{vimeo[1]}" + (f"?h={vimeo[2]}" if vimeo[2] else "")
+            return look_up(job, player, {"Referer": "https://vimeo.com/"})
+        except yt_dlp.utils.DownloadError:
+            pass
     try:
         return look_up(job, job.url)
     except yt_dlp.utils.DownloadError as e:
@@ -452,7 +460,7 @@ def download(job, video):
     job.state = "ready"
 
 
-REFUSED = re.compile(r"not a bot|http error (401|403|429)|log ?in|sign ?in|cookies|registered users|blocked|captcha|rate.?limit|status code|unexpected response|timed out|connection", re.I)
+REFUSED = re.compile(r"not a bot|http error (401|403|429)|log ?in|sign ?in|cookies|registered users|authentication|blocked|captcha|rate.?limit", re.I)
 
 
 def explain(error):
@@ -461,13 +469,13 @@ def explain(error):
         return "YouTube wants proof that you're a person right now. Try again later."
     if "drm" in low:
         return "That video is copy-protected, so it can't be downloaded."
-    if any(w in low for w in ("private", "log in", "login", "sign in", "members-only", "cookies", "registered users")):
+    if any(w in low for w in ("private", "log in", "logged-in", "authentication", "login", "sign in", "members-only", "cookies", "registered users")):
         return "That video needs an account to watch, so Snag can't reach it."
     if "not available in your country" in low or "geo" in low:
         return "That video isn't available in the country this server is in."
     if "http error 403" in low or "http error 429" in low:
         return "That site is turning downloads away right now. Try again later."
-    if "http error 404" in low or "unavailable" in low or "removed" in low:
+    if "http error 404" in low or "unavailable" in low or "removed" in low or "not found" in low:
         return "That video is gone, or the link is wrong."
     if "unsupported url" in low or "no video" in low:
         return "No video found on that page. Open the video by itself, then copy that link."
@@ -488,9 +496,9 @@ def guard(work):
                 print(f"[snag] {urlparse(job.url).hostname}: {str(e)[:300]}", flush=True)
             if not cause:
                 job.reason = re.sub(r"\s+", " ", re.sub(r"\x1b\[[\d;]*m", "", str(e)))[:400]
-                job.refused = not KEY and "drm" not in job.reason.lower() and bool(REFUSED.search(job.reason))
+                job.refused = not KEY and not re.search("drm|vimeo", job.reason, re.I) and bool(REFUSED.search(job.reason))
             if job.refused:
-                job.fail("That site turns away cloud servers like this one. Your Mac can get it over your home internet.")
+                job.fail("That site turned this cloud server away. Your Mac may still get it over your home internet.")
             else:
                 job.fail(str(cause) if cause else explain(e))
     return run
