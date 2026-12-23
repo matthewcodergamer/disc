@@ -1,0 +1,514 @@
+"""Snag: paste a link, get the video. One small server, one page."""
+import asyncio
+import html
+import ipaddress
+import itertools
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import unquote, urljoin, urlparse
+
+import uvicorn
+import yt_dlp
+from starlette.applications import Starlette
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+HERE = Path(__file__).parent
+WORK = Path(tempfile.gettempdir()) / "snag"
+MAX_BYTES = int(os.environ.get("SNAG_MAX_MB", "1500")) * 1024 * 1024
+KEEP_SECONDS = 30 * 60
+MAX_WAITING = 8
+CONVERT = os.environ.get("SNAG_CONVERT") == "1"
+ALLOW_PRIVATE = os.environ.get("SNAG_ALLOW_PRIVATE") == "1"
+
+shutil.rmtree(WORK, ignore_errors=True)
+WORK.mkdir(parents=True)
+
+
+class Stop(Exception):
+    """Ends a job with a message meant for the person reading the page."""
+
+
+# ---------------------------------------------------------------- safety
+# The server opens whatever address it is given, so it must never be usable
+# to reach machines on its own network.
+
+_resolve = socket.getaddrinfo
+
+
+def _public_only(host, *args, **kwargs):
+    found = _resolve(host, *args, **kwargs)
+    if not ALLOW_PRIVATE:
+        for item in found:
+            if not ipaddress.ip_address(item[4][0].split("%")[0]).is_global:
+                raise socket.gaierror(f"{host} is not a public address")
+    return found
+
+
+socket.getaddrinfo = _public_only
+
+
+def clean_url(text):
+    """Accept a bare link or a whole share message with a link inside it."""
+    text = (text or "").strip()
+    found = re.search(r"https?://[^\s<>\"']+", text, re.I)
+    if found:
+        url = found.group(0).rstrip(".,;)]}")
+    elif re.fullmatch(r"[\w-]+(\.[\w-]+)+(/\S*)?", text):
+        url = "https://" + text
+    else:
+        raise Stop("That isn't a link. Copy the video's link, then paste it here.")
+    host = urlparse(url).hostname
+    try:
+        _public_only(host, None)
+    except (OSError, UnicodeError):
+        raise Stop("That address doesn't exist. Check the link and paste it again.")
+    return url
+
+
+# ------------------------------------------------------------------ jobs
+
+
+class Job:
+    def __init__(self, url):
+        self.id = uuid.uuid4().hex
+        self.url = url
+        self.state = "looking"
+        self.title = ""
+        self.percent = 0
+        self.got = 0
+        self.size = 0
+        self.parts = 1
+        self.choices = []
+        self.entries = []
+        self.error = ""
+        self.note = ""
+        self.path = None
+        self.filename = ""
+        self.cancelled = False
+        self.touched = time.time()
+        self.dir = WORK / self.id
+        self.dir.mkdir()
+
+    def view(self):
+        return {
+            "id": self.id,
+            "state": self.state,
+            "title": self.title,
+            "percent": round(self.percent, 1),
+            "got": self.got,
+            "size": self.size,
+            "choices": self.choices,
+            "error": self.error,
+            "note": self.note,
+            "filename": self.filename,
+        }
+
+    def fail(self, message):
+        self.state = "error"
+        self.error = message
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+JOBS = {}
+POOL = ThreadPoolExecutor(max_workers=int(os.environ.get("SNAG_WORKERS", "2")))
+
+
+def sweep():
+    while True:
+        time.sleep(60)
+        for job in list(JOBS.values()):
+            if time.time() - job.touched > KEEP_SECONDS:
+                job.cancelled = True
+                shutil.rmtree(job.dir, ignore_errors=True)
+                JOBS.pop(job.id, None)
+
+
+# ----------------------------------------------------- finding the video
+
+
+class Quiet:
+    def debug(self, _): pass
+    def info(self, _): pass
+    def warning(self, _): pass
+    def error(self, _): pass
+
+
+def options(job, referer=None):
+    seen = {}
+
+    def progress(d):
+        if job.cancelled:
+            raise Stop("Cancelled.")
+        if d["status"] not in ("downloading", "finished"):
+            return
+        job.touched = time.time()
+        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+        done = d.get("downloaded_bytes") or 0
+        if max(total, done) > MAX_BYTES:
+            raise Stop(f"That video is over {MAX_BYTES // 1024 // 1024} MB, which is too big for this server.")
+        # Picture and sound often arrive as two files, so count both.
+        expected = job.parts
+        seen[d.get("filename")] = (done, total)
+        fraction = d.get("fragment_index", 0) / d["fragment_count"] if d.get("fragment_count") else 0
+        if total:
+            fraction = min(done / total, 1)
+        if d["status"] == "finished":
+            fraction = 1
+        finished = len(seen) - 1
+        job.state = "downloading"
+        job.percent = max(job.percent, min(100 * (finished + fraction) / max(expected, finished + 1), 100))
+        job.got = sum(x[0] for x in seen.values())
+        job.size = sum(x[1] for x in seen.values()) if len(seen) == expected else 0
+
+    def finishing(d):
+        if d["status"] == "started":
+            job.state = "finishing"
+
+    def check(info, *, incomplete=False):
+        if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+            raise Stop("That's a live stream. Paste the link again once it has ended.")
+        return None
+
+    opts = {
+        "outtmpl": {"default": str(job.dir / "video.%(ext)s")},
+        # H.264 picture with AAC sound is what the iPhone's Photos app accepts.
+        "format": "bv*+ba/b",
+        "format_sort": ["vcodec:h264", "lang", "quality", "res:1080", "fps", "hdr:12", "acodec:aac"],
+        "merge_output_format": "mp4",
+        "postprocessors": [{"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}],
+        "noplaylist": True,
+        "playlist_items": "1",
+        "match_filter": check,
+        "progress_hooks": [progress],
+        "postprocessor_hooks": [finishing],
+        "logger": Quiet(),
+        "quiet": True,
+        "noprogress": True,
+        "socket_timeout": 20,
+        "retries": 3,
+        "fragment_retries": 5,
+        "concurrent_fragment_downloads": 4,
+        "cachedir": str(WORK / "cache"),
+    }
+    if referer:
+        opts["http_headers"] = {"Referer": referer}
+    return opts
+
+
+VIDEO_FILE = r"\.(?:m3u8|mpd|mp4|m4v|mov|webm)(?:\?[^\s\"'<>\\)]*)?"
+ABSOLUTE = re.compile(r"(?:https?:)?//[^\s\"'<>\\()]+?" + VIDEO_FILE, re.I)
+QUOTED = re.compile(r"[\"'(=]\s*([^\"'()\s<>=]+?" + VIDEO_FILE + r")", re.I)
+FRAME = re.compile(r"<(?:iframe|embed|object)\b[^>]*?\b(?:data-)?(?:lazy-)?(?:src|data)\s*=\s*[\"']([^\"']+)", re.I)
+UNLIKELY = re.compile(r"preview|thumb|sprite|teaser|/ads?/|advert|preroll", re.I)
+
+
+def fetch(url, referer):
+    headers = {"Referer": referer} if referer else {}
+    with yt_dlp.YoutubeDL({"logger": Quiet(), "quiet": True, "socket_timeout": 15}) as ydl:
+        with ydl.urlopen(yt_dlp.networking.Request(url, headers=headers)) as page:
+            return page.url, page.read(4_000_000).decode("utf-8", "replace")
+
+
+def scan(url, titles, referer=None, depth=0, visited=None):
+    """Read a page and the frames inside it, yielding (video link, page it sits on)."""
+    visited = visited if visited is not None else set()
+    if url in visited or len(visited) > 12:
+        return
+    visited.add(url)
+    try:
+        url, text = fetch(url, referer)
+    except Exception:
+        return
+    # Players often hide the link inside JSON or percent-encoding.
+    text = html.unescape(text)
+    if depth == 0 and (name := re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)):
+        titles.append(name.group(1).strip())
+    text = text.replace("\\/", "/")
+    text = re.sub(r"\\u00(2[fF]|26|3[dDfF]|3[aA])", lambda m: chr(int(m.group(1), 16)), text)
+    if re.search(r"https?%3A%2F%2F", text, re.I):
+        text += "\n" + unquote(text)
+
+    links = [m.group(0) for m in ABSOLUTE.finditer(text)] + [m.group(1) for m in QUOTED.finditer(text)]
+    links = list(dict.fromkeys(urljoin(url, link) for link in links))
+    # Streams come first because they carry every quality; likely ads go last.
+    links.sort(key=lambda x: (bool(UNLIKELY.search(x)), not re.search(r"\.(m3u8|mpd)", x, re.I)))
+    for link in links[:8]:
+        yield link, url
+    if depth < 3:
+        for m in itertools.islice(FRAME.finditer(text), 10):
+            frame = urljoin(url, m.group(1).strip())
+            if frame.startswith("http"):
+                yield frame, url
+                yield from scan(frame, titles, url, depth + 1, visited)
+
+
+def look_up(job, url, referer=None):
+    """Return (videos, options used). Nothing is downloaded yet."""
+    opts = options(job, referer)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False, process=False)
+        for _ in range(5):
+            if not info or info.get("_type") != "url":
+                break
+            info = ydl.extract_info(info["url"], download=False, process=False, ie_key=info.get("ie_key"))
+        if not info:
+            raise yt_dlp.utils.DownloadError("Unsupported URL")
+        if info.get("_type") in ("playlist", "multi_video"):
+            videos = [e for e in itertools.islice(info["entries"], 30) if e]
+        else:
+            videos = [info]
+        if not videos:
+            raise yt_dlp.utils.DownloadError("Unsupported URL")
+        name = info.get("title") or ""
+        extra = {
+            "webpage_url": info.get("webpage_url") or url,
+            "extractor": info.get("extractor") or "generic",
+            "extractor_key": info.get("extractor_key") or "Generic",
+        }
+        return [{"info": v, "extra": extra, "referer": referer, "page_title": name} for v in videos]
+
+
+NOT_FOUND = re.compile(r"unsupported url|no video|no media|unable to extract|http error 404", re.I)
+
+
+def find(job):
+    try:
+        return look_up(job, job.url)
+    except yt_dlp.utils.DownloadError as e:
+        if not NOT_FOUND.search(str(e)):
+            raise
+        first = e
+    titles = []
+    for link, page in scan(job.url, titles):
+        if job.cancelled:
+            raise Stop("Cancelled.")
+        try:
+            videos = look_up(job, link, page)
+        except Exception:
+            continue
+        # The page the person pasted has a better name than the bare file does.
+        if len(videos) == 1 and titles and titles[0]:
+            videos[0]["page_title"] = titles[0]
+            videos[0]["named_by_page"] = True
+        return videos
+    raise first
+
+
+# ----------------------------------------------------------- fetching it
+
+
+def title_of(video, number=None):
+    title = video["page_title"] if video.get("named_by_page") else video["info"].get("title") or video["page_title"]
+    if not number:
+        title = re.sub(r" \(1\)$", "", title or "")
+    title = re.sub(r"\s+", " ", title or "").strip()
+    return title or (f"Video {number}" if number else "Video")
+
+
+def codecs(path):
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-i", str(path)], capture_output=True, text=True, errors="replace").stderr
+    picture = re.search(r"Stream #.*?: Video: (\w+)[^\n]*", out)
+    sound = re.search(r"Stream #.*?: Audio: (\w+)", out)
+    return (picture.group(1) if picture else "", sound.group(1) if sound else "", picture.group(0) if picture else "")
+
+
+def make_playable(job, path):
+    """Leave the file alone unless the iPhone would refuse it."""
+    picture, sound, line = codecs(path)
+    if not picture:
+        if not sound:
+            raise Stop("That link gave back a file that isn't a video.")
+        return path
+    fine_sound = sound in ("", "aac", "mp3", "alac", "ac3", "eac3")
+    copyable = picture == "h264" or picture == "hevc"
+    if copyable and fine_sound and path.suffix in (".mp4", ".mov", ".m4v") and not (picture == "hevc" and "hev1" in line):
+        return path
+    if not copyable and not CONVERT:
+        job.note = "Photos can't open this video's format. Save it to Files and play it with VLC."
+        return path
+    job.state = "finishing"
+    out = job.dir / "ready.mp4"
+    args = ["-c:v", "copy"] if copyable else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+    if picture == "hevc":
+        args += ["-tag:v", "hvc1"]
+    args += ["-c:a", "copy" if sound == "aac" else "aac", "-movflags", "+faststart"]
+    done = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?", *args, str(out)])
+    return out if done.returncode == 0 and out.stat().st_size else path
+
+
+def download(job, video):
+    job.state = "downloading"
+    job.title = title_of(video)
+    with yt_dlp.YoutubeDL(options(job, video["referer"])) as ydl:
+        # Note how many files are coming before they start, so progress is honest.
+        original = ydl.process_info
+
+        def process_info(info):
+            job.parts = len(info.get("requested_formats") or [info])
+            if info.get("title") and job.title == "Video":
+                job.title = re.sub(r"\s+", " ", info["title"]).strip()
+            return original(info)
+        ydl.process_info = process_info
+        ydl.process_ie_result(video["info"], download=True, extra_info=video["extra"])
+    files = [f for f in job.dir.iterdir() if f.is_file() and f.suffix not in (".part", ".ytdl", ".temp")]
+    if not files:
+        raise Stop("Nothing came back from that link. Open it in Safari to check that the video still plays.")
+    path = make_playable(job, max(files, key=lambda f: f.stat().st_size))
+    name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]+", " ", job.title)
+    name = re.sub(r"\s+", " ", name).strip(" .")[:90] or "Video"
+    job.path = path
+    job.filename = name + path.suffix
+    job.size = path.stat().st_size
+    job.percent = 100
+    job.touched = time.time()
+    job.state = "ready"
+
+
+def explain(error):
+    text = str(error)
+    low = text.lower()
+    if "confirm you" in low and "bot" in low:
+        return "YouTube is refusing this server. Run Snag on your Mac for YouTube links."
+    if "drm" in low:
+        return "That video is copy-protected, so it can't be downloaded."
+    if any(w in low for w in ("private", "log in", "login", "sign in", "members-only", "cookies", "registered users")):
+        return "That video needs an account to watch, so Snag can't reach it."
+    if "not available in your country" in low or "geo" in low:
+        return "That video isn't available in the country this server is in."
+    if "http error 403" in low or "http error 429" in low:
+        return "That site refused this server. Try again later, or run Snag on your Mac."
+    if "http error 404" in low or "unavailable" in low or "removed" in low:
+        return "That video is gone, or the link is wrong."
+    if "unsupported url" in low or "no video" in low:
+        return "No video found on that page. Open the video by itself, then copy that link."
+    if "timed out" in low or "resolve" in low or "connection" in low:
+        return "That site didn't answer. Try again in a minute."
+    return "That video couldn't be downloaded. Try the share link from the video itself."
+
+
+def guard(work):
+    def run(job, *args):
+        try:
+            work(job, *args)
+        except Exception as e:
+            cause = e
+            while cause and not isinstance(cause, Stop):
+                cause = (getattr(cause, "exc_info", None) or [None, None])[1] or cause.__cause__ or cause.__context__
+            if not isinstance(e, Stop) and not cause:
+                print(f"[snag] {urlparse(job.url).hostname}: {str(e)[:300]}", flush=True)
+            job.fail(str(cause) if cause else explain(e))
+    return run
+
+
+@guard
+def start(job):
+    videos = find(job)
+    if len(videos) == 1:
+        return download(job, videos[0])
+    job.entries = videos
+    job.title = videos[0]["page_title"]
+    job.choices = [
+        {"title": title_of(v, i + 1) if v["info"].get("title") else f"Video {i + 1}", "seconds": v["info"].get("duration") or 0}
+        for i, v in enumerate(videos)
+    ]
+    job.state = "choose"
+
+
+@guard
+def pick(job, index):
+    download(job, job.entries[index])
+
+
+# ------------------------------------------------------------------- web
+
+
+async def body(request):
+    try:
+        data = await request.json()
+    except ValueError:
+        data = None
+    return data if isinstance(data, dict) else {}
+
+
+def say(message, status=400):
+    return JSONResponse({"error": message}, status)
+
+
+async def api_start(request):
+    data = await body(request)
+    if sum(j.state in ("looking", "downloading", "finishing") for j in JOBS.values()) >= MAX_WAITING:
+        return say("Too many downloads are running. Wait for one to finish.", 429)
+    try:
+        url = await asyncio.to_thread(clean_url, str(data.get("url", "")))
+    except Stop as e:
+        return say(str(e))
+    job = Job(url)
+    JOBS[job.id] = job
+    POOL.submit(start, job)
+    return JSONResponse(job.view())
+
+
+async def api_job(request):
+    job = JOBS.get(request.path_params["id"])
+    if not job:
+        return say("The server restarted and lost that download. Paste the link again.", 404)
+    if request.method == "DELETE":
+        job.cancelled = True
+        return JSONResponse({"ok": True})
+    job.touched = time.time()
+    return JSONResponse(job.view())
+
+
+async def api_pick(request):
+    job = JOBS.get(request.path_params["id"])
+    data = await body(request)
+    index = data.get("index")
+    if not job or job.state != "choose" or type(index) is not int or not 0 <= index < len(job.entries):
+        return say("That choice is no longer available. Paste the link again.", 409)
+    job.state = "downloading"
+    POOL.submit(pick, job, index)
+    return JSONResponse(job.view())
+
+
+async def file(request):
+    job = JOBS.get(request.path_params["id"])
+    if not job or job.state != "ready" or not job.path.exists():
+        return PlainTextResponse("This download has expired. Paste the link again.", 404)
+    job.touched = time.time()
+    kind = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm"}.get(job.path.suffix)
+    return FileResponse(job.path, filename=job.filename, media_type=kind, headers={"Cache-Control": "private, no-store"})
+
+
+async def home(_):
+    return FileResponse(HERE / "static" / "index.html", headers={"Cache-Control": "no-cache", "X-Robots-Tag": "noindex"})
+
+
+async def robots(_):
+    return PlainTextResponse("User-agent: *\nDisallow: /\n")
+
+
+app = Starlette(routes=[
+    Route("/", home),
+    Route("/healthz", lambda _: PlainTextResponse("ok")),
+    Route("/robots.txt", robots),
+    Route("/api/start", api_start, methods=["POST"]),
+    Route("/api/job/{id}", api_job, methods=["GET", "DELETE"]),
+    Route("/api/job/{id}/pick", api_pick, methods=["POST"]),
+    Route("/file/{id}", file),
+    Mount("/static", StaticFiles(directory=HERE / "static")),
+])
+
+if __name__ == "__main__":
+    threading.Thread(target=sweep, daemon=True).start()
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8700")), log_level="warning")

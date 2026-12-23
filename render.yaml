@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: snag-matthewcoder
+    runtime: docker
+    plan: free
+    branch: snag
+    healthCheckPath: /healthz

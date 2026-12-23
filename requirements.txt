@@ -1,0 +1,4 @@
+yt-dlp[default,curl-cffi]
+deno
+starlette>=1.0,<2
+uvicorn>=0.40
