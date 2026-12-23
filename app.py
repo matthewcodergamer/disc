@@ -611,9 +611,17 @@ async def home_find(request):
     return JSONResponse({"url": url if time.time() - seen < 200 else ""}, headers={"Cache-Control": "no-store"})
 
 
-async def mac_script(request):
+def with_address(request, path, kind):
     site = os.environ.get("RENDER_EXTERNAL_URL") or str(request.base_url).rstrip("/")
-    return PlainTextResponse((HERE / "mac.sh").read_text().replace("__SITE__", site))
+    return PlainTextResponse((HERE / path).read_text().replace("__SITE__", site), media_type=kind, headers={"Cache-Control": "no-cache"})
+
+
+async def mac_script(request):
+    return with_address(request, "mac.sh", "text/plain")
+
+
+async def safari_script(request):
+    return with_address(request, "static/snag.user.js", "text/javascript")
 
 
 async def api_start(request):
@@ -676,6 +684,7 @@ app = Starlette(routes=[
     Route("/healthz", lambda _: PlainTextResponse("ok")),
     Route("/robots.txt", robots),
     Route("/mac", mac_script),
+    Route("/snag.user.js", safari_script),
     Route("/api/home", home_find),
     Route("/api/home/beat", home_beat, methods=["POST"]),
     Route("/api/start", api_start, methods=["POST"]),

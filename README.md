@@ -14,6 +14,17 @@ On the iPhone, open the link in Safari and use Share, then Add to Home Screen.
 Render's free plan sleeps after 15 minutes without a visit, so the first video after a break takes about a
 minute longer. It includes 5 GB of downloads a month.
 
+## Save from inside Safari
+
+Some sites turn away cloud servers but are happy with your phone. The Safari button puts **Save video** on the page
+you're watching and downloads over the phone's own connection.
+
+1. Install [Userscripts](https://apps.apple.com/app/userscripts/id1463298887), a free Safari extension.
+2. Turn it on in Safari's extension settings and allow it on all websites.
+3. Open `https://snag-matthewcoder.onrender.com/snag.user.js` and choose Install from the Userscripts menu.
+
+It can't save from YouTube, which never gives the page a file.
+
 ## Let your Mac do the downloading
 
 YouTube, TikTok and others often turn away cloud servers. Set your Mac up once and it downloads over your home

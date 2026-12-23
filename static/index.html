@@ -69,6 +69,7 @@ input:focus-visible{outline-offset:0}
 ul{list-style:none;padding:0;margin-top:18px;border-top:1px solid rgba(255,255,255,.35)}
 li button{background:none;color:var(--white);border-radius:0;height:auto;min-height:58px;padding:12px 0;justify-content:space-between;gap:16px;text-align:left;font-weight:600;font-size:17px;line-height:1.3;border-bottom:1px solid rgba(255,255,255,.35)}
 li button:active{background:var(--deep)}
+ol a{color:var(--yellow);text-underline-offset:3px}
 details{margin-top:12px;color:var(--soft);font-size:15px}
 summary{cursor:pointer;padding:8px 0;text-decoration:underline;text-underline-offset:4px}
 details p{overflow-wrap:anywhere}
@@ -111,6 +112,7 @@ li span:last-child{color:var(--soft);font-feature-settings:"tnum";flex:none;font
   <form class="act" id="form" novalidate>
     <input id="link" type="url" inputmode="url" enterkeyhint="go" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Video link" aria-label="Video link">
     <button id="go">Paste and download</button>
+    <button class="quiet" id="useButton" type="button" hidden>Get the Safari button</button>
     <button class="plain" id="useMac" type="button" hidden>Set up my Mac</button>
   </form>
 </main>
@@ -126,6 +128,20 @@ li span:last-child{color:var(--soft);font-feature-settings:"tnum";flex:none;font
   <p class="say" id="chooseSay"></p>
   <ul id="list"></ul>
   <div class="act"><button class="plain" id="back" type="button">Use a different link</button></div>
+</main>
+
+<main id="button" hidden>
+  <h1>Save from Safari</h1>
+  <p class="say">This puts a Save video button on the page you’re watching. It uses your phone’s own connection, so there’s no cloud server to turn away.</p>
+  <ol>
+    <li>Install <a href="https://apps.apple.com/app/userscripts/id1463298887">Userscripts</a>, a free Safari extension, and open it once.</li>
+    <li>In Settings, find Safari, then Extensions, then Userscripts. Turn it on and set All Websites to Allow.</li>
+    <li>Tap Add the button below. On the page of code that opens, tap the button beside the address bar, choose Userscripts, then Install.</li>
+  </ol>
+  <div class="act">
+    <a class="button" href="/snag.user.js">Add the button</a>
+    <button class="plain" id="leaveButton" type="button">Back</button>
+  </div>
 </main>
 
 <main id="mac" hidden>
@@ -169,7 +185,7 @@ const clock = s => s ? `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padSt
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
 function show(name) {
-  for (const s of ["idle", "busy", "choose", "mac", "ready"]) $(s).hidden = s !== name;
+  for (const s of ["idle", "busy", "choose", "button", "mac", "ready"]) $(s).hidden = s !== name;
   scrollTo(0, 0);
 }
 function fill(percent) {
@@ -200,6 +216,7 @@ function home(problem) {
   $("headline").textContent = problem ? "That didn’t work" : "Paste a link. Keep the video.";
   $("hint").textContent = problem || WORKS;
   $("useMac").hidden = !(problem && refused);
+  $("useButton").hidden = !(problem && refused && iOS);
   $("more").hidden = !(problem && reason);
   $("more").open = false;
   $("reason").textContent = reason;
@@ -371,6 +388,8 @@ $("cancel").onclick = $("back").onclick = $("another").onclick = () => home();
 $("photos").onclick = share;
 $("line").textContent = LINE;
 $("useMac").onclick = () => show("mac");
+$("useButton").onclick = () => show("button");
+$("leaveButton").onclick = () => home();
 $("leaveMac").onclick = () => home();
 $("copy").onclick = async () => {
   try { await navigator.clipboard.writeText(LINE); $("copy").textContent = "Copied"; setTimeout(() => $("copy").textContent = "Copy the line", 2000); }
@@ -385,7 +404,7 @@ function handOver() {
   // Kept in the address so that a Home Screen copy of this page stays paired.
   if (key) document.querySelector("link[rel=manifest]")?.remove();
   history.replaceState(null, "", key ? "/#pair=" + key : "/");
-  if (handed === "mac") return show("mac");
+  if (handed === "mac" || handed === "button") return show(handed);
   if (/^https?:/.test(handed)) { $("link").value = handed; return start(handed); }
   if (key) findMac().then(state => {
     if (!$("idle").hidden) $("hint").textContent = state === "on" ? "Your Mac is connected, so downloads use your home internet." : "Your Mac isn’t answering. Some sites won’t work until it’s on.";
