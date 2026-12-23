@@ -27,7 +27,7 @@ fi
 bin/uv pip install -q --python venv/bin/python --upgrade -r requirements.txt imageio-ffmpeg qrcode playwright
 ln -sf "$(venv/bin/python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" venv/bin/ffmpeg
 echo "Getting the browser that finds embedded videos."
-venv/bin/python -m playwright install chromium >/dev/null || echo "The browser didn't install. Everything else still works."
+venv/bin/python -m playwright install --only-shell chromium >browser.log 2>&1 || echo "The browser didn't install. Everything else still works."
 
 if [ ! -x bin/cloudflared ]; then
   case "$(uname -m)" in arm64) chip=arm64 ;; *) chip=amd64 ;; esac
