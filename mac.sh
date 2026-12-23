@@ -2,6 +2,9 @@
 # Sets this Mac up to download for Snag over your home internet.
 # To remove it: curl -fsSL __SITE__/mac | bash -s remove
 set -euo pipefail
+
+# Wrapped so that nothing below can swallow the rest of the script when it is piped in.
+main() {
 SITE="__SITE__"
 APP="$HOME/Snag"
 NAME="com.snag.home"
@@ -10,7 +13,7 @@ PLIST="$HOME/Library/LaunchAgents/$NAME.plist"
 if [ "${1:-}" = remove ]; then
   launchctl bootout "gui/$(id -u)/$NAME" 2>/dev/null || true
   rm -f "$PLIST"
-  rm -rf "$APP"
+  if [ -f "$APP/home.py" ]; then rm -rf "$APP"; fi
   echo "Snag is off this Mac."
   exit 0
 fi
@@ -18,7 +21,7 @@ fi
 mkdir -p "$APP/bin" "$(dirname "$PLIST")"
 cd "$APP"
 echo "Getting Snag. The first time takes a few minutes."
-curl -fsSL "https://codeload.github.com/matthewcodergamer/disc/tar.gz/refs/heads/snag" | tar xz --strip-components 1
+curl -fsSL "https://codeload.github.com/matthewcodergamer/disc/tar.gz/refs/heads/snag" | tar xzf - --strip-components 1
 
 if [ ! -x bin/uv ]; then
   curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$APP/bin" UV_NO_MODIFY_PATH=1 sh >/dev/null 2>&1
@@ -31,7 +34,7 @@ venv/bin/python -m playwright install --only-shell chromium >browser.log 2>&1 ||
 
 if [ ! -x bin/cloudflared ]; then
   case "$(uname -m)" in arm64) chip=arm64 ;; *) chip=amd64 ;; esac
-  curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-$chip.tgz" | tar xz -C bin
+  curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-$chip.tgz" | tar xzf - -C bin
 fi
 
 [ -s key ] || (umask 077; venv/bin/python -c 'import secrets; print(secrets.token_urlsafe(24))' > key)
@@ -76,3 +79,5 @@ fi
 venv/bin/python -c "import qrcode,sys; q=qrcode.QRCode(border=2); q.add_data(sys.argv[1]); q.print_ascii(invert=True)" "$SITE/#pair=$key"
 echo "Point your iPhone's camera at the code. That's the last step."
 echo "You can close this window. Snag keeps running whenever this Mac is on."
+}
+main "$@" </dev/null
